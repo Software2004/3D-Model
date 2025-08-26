@@ -1,0 +1,474 @@
+package com.example.model3d
+
+import android.graphics.Color
+import android.annotation.SuppressLint
+import android.os.Bundle
+import android.util.Log
+import android.view.Choreographer
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.SurfaceView
+import android.view.WindowManager
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.enableEdgeToEdge
+import androidx.appcompat.app.AppCompatActivity
+import com.google.android.filament.Fence
+import com.google.android.filament.IndirectLight
+import com.google.android.filament.Skybox
+import com.google.android.filament.View
+import com.google.android.filament.utils.AutomationEngine
+import com.google.android.filament.utils.HDRLoader
+import com.google.android.filament.utils.IBLPrefilterContext
+import com.google.android.filament.utils.KTX1Loader
+import com.google.android.filament.utils.ModelViewer
+import com.google.android.filament.utils.RemoteServer
+import com.google.android.filament.utils.Utils
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.io.RandomAccessFile
+import java.net.URI
+import java.nio.Buffer
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+import java.util.zip.ZipInputStream
+
+class MainActivity : AppCompatActivity() {
+    companion object {
+        // Load the library for the utility layer, which in turn loads gltf10 and the Filament core.
+        init {
+            Utils.init()
+        }
+
+        private const val TAG = "gltf-viewer"
+    }
+
+    private lateinit var surfaceView: SurfaceView
+    private lateinit var choreographer: Choreographer
+    private val frameScheduler = FrameCallback()
+    private lateinit var modelViewer: ModelViewer
+    private lateinit var textView: TextView
+    private val doubleTapListener = DoubleTapListener()
+    private lateinit var doubleTapDetector: GestureDetector
+    private var remoteServer: RemoteServer? = null
+    private var statusToast: Toast? = null
+    private var statusText: String? = null
+    private var latestDownload: String? = null
+    private val automation = AutomationEngine()
+    private var loadStartTime = 0L
+    private var loadStartFence: Fence? = null
+    private val viewerContent = AutomationEngine.ViewerContent()
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContentView(R.layout.activity_main)
+
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        textView = findViewById(R.id.user_hint)
+        surfaceView = findViewById(R.id.main_sv)
+        choreographer = Choreographer.getInstance()
+
+        doubleTapDetector = GestureDetector(applicationContext, doubleTapListener)
+
+        modelViewer = ModelViewer(surfaceView)
+        viewerContent.view = modelViewer.view
+        viewerContent.sunlight = modelViewer.light
+        viewerContent.lightManager = modelViewer.engine.lightManager
+        viewerContent.scene = modelViewer.scene
+        viewerContent.renderer = modelViewer.renderer
+
+        // Configure light to always come from front center of screen
+        val lightManager = modelViewer.engine.lightManager
+        lightManager.setIntensity(modelViewer.light, 120_000.0f) // Strong front light
+        lightManager.setDirection(modelViewer.light, 0.0f, 0.0f, -1.0f) // Light pointing straight forward from screen
+
+        surfaceView.setOnTouchListener { _, event ->
+            modelViewer.onTouchEvent(event)
+            doubleTapDetector.onTouchEvent(event)
+            true
+        }
+
+        createDefaultRenderables()
+        createIndirectLight()
+
+        setStatusText("To load a new model, go to the above URL on your host machine.")
+
+        val view = modelViewer.view
+
+        /*
+         * Note: The settings below are overriden when connecting to the remote UI.
+         */
+
+        // on mobile, better use lower quality color buffer
+        view.renderQuality = view.renderQuality.apply {
+            hdrColorBuffer = View.QualityLevel.MEDIUM
+        }
+
+        // dynamic resolution often helps a lot
+        view.dynamicResolutionOptions = view.dynamicResolutionOptions.apply {
+            enabled = true
+            quality = View.QualityLevel.MEDIUM
+        }
+
+        // MSAA is needed with dynamic resolution MEDIUM
+        view.multiSampleAntiAliasingOptions = view.multiSampleAntiAliasingOptions.apply {
+            enabled = true
+        }
+
+        // FXAA is pretty cheap and helps a lot
+        view.antiAliasing = View.AntiAliasing.FXAA
+
+        // ambient occlusion is the cheapest effect that adds a lot of quality
+        view.ambientOcclusionOptions = view.ambientOcclusionOptions.apply {
+            enabled = false // Disabled to reduce shadows and make model brighter
+        }
+
+        // bloom is pretty expensive but adds a fair amount of realism
+        view.bloomOptions = view.bloomOptions.apply {
+            enabled = true
+        }
+
+        remoteServer = RemoteServer(8082)
+    }
+
+    private fun createDefaultRenderables() {
+        val buffer = assets.open("model/human_head.glb").use { input ->
+            val bytes = ByteArray(input.available())
+            input.read(bytes)
+            ByteBuffer.wrap(bytes)
+        }
+
+        modelViewer.loadModelGltfAsync(buffer) { uri -> readCompressedAsset("model/$uri") }
+        updateRootTransform()
+    }
+
+    private fun createIndirectLight() {
+        val engine = modelViewer.engine
+        val scene = modelViewer.scene
+        val ibl = "venetian_crossroads_2k"
+
+        // Use HDR file for IBL generation but create white skybox
+        readCompressedAsset("envs/$ibl/lightroom_14b.hdr").let { hdrBuffer ->
+            val hdrTexture = HDRLoader.createTexture(engine, hdrBuffer)
+            if (hdrTexture == null) {
+                Log.e(TAG, "Could not decode HDR file for IBL")
+                return
+            }
+
+            // Create IBL preprocessing context
+            val context = IBLPrefilterContext(engine)
+
+            // Convert equirectangular HDR to cubemap
+            val skyboxConverter = IBLPrefilterContext.EquirectangularToCubemap(context)
+            val skyboxTexture = skyboxConverter.run(hdrTexture)!!
+
+            // Generate specular reflections (this creates the cubemap for IBL)
+            val specularFilter = IBLPrefilterContext.SpecularFilter(context)
+            val reflections = specularFilter.run(skyboxTexture)
+
+            // High intensity indirect light plus front directional light
+            val indirectLight = IndirectLight.Builder()
+                .reflections(reflections)
+                .intensity(120_000.0f) // Reduced since we now have front directional light
+                .build(engine)
+
+            // Create white skybox instead of using the HDR environment
+            val whiteSkybox = Skybox.Builder()
+                .color(1.0f, 1.0f, 1.0f, 1.0f) // White color
+                .build(engine)
+
+            // Clean up temporary resources
+            engine.destroyTexture(hdrTexture)
+            engine.destroyTexture(skyboxTexture) // We don't need this for the skybox anymore
+            specularFilter.destroy()
+            skyboxConverter.destroy()
+            context.destroy()
+
+            // Apply to scene
+            scene.indirectLight = indirectLight
+            scene.skybox = whiteSkybox
+            viewerContent.indirectLight = indirectLight
+        }
+    }
+
+    private fun readCompressedAsset(assetName: String): ByteBuffer {
+        val input = assets.open(assetName)
+        val bytes = ByteArray(input.available())
+        input.read(bytes)
+        return ByteBuffer.wrap(bytes)
+    }
+
+    private fun clearStatusText() {
+        statusToast?.let {
+            it.cancel()
+            statusText = null
+        }
+    }
+
+    private fun setStatusText(text: String) {
+        runOnUiThread {
+            if (statusToast == null || statusText != text) {
+                statusText = text
+                statusToast = Toast.makeText(applicationContext, text, Toast.LENGTH_SHORT)
+                //statusToast!!.show()
+            }
+        }
+    }
+
+    private suspend fun loadGlb(message: RemoteServer.ReceivedMessage) {
+        withContext(Dispatchers.Main) {
+            modelViewer.destroyModel()
+            modelViewer.loadModelGlb(message.buffer)
+            updateRootTransform()
+            loadStartTime = System.nanoTime()
+            loadStartFence = modelViewer.engine.createFence()
+        }
+    }
+
+    private suspend fun loadHdr(message: RemoteServer.ReceivedMessage) {
+        withContext(Dispatchers.Main) {
+            val engine = modelViewer.engine
+            val hdrTexture = HDRLoader.createTexture(engine, message.buffer)
+            if (hdrTexture == null) {
+                setStatusText("Could not decode HDR file.")
+            } else {
+                setStatusText("Successfully decoded HDR file.")
+
+                val context = IBLPrefilterContext(engine)
+                val skyboxConverter = IBLPrefilterContext.EquirectangularToCubemap(context)
+                val skyboxTexture = skyboxConverter.run(hdrTexture)!!
+                engine.destroyTexture(hdrTexture)
+
+                val specularFilter = IBLPrefilterContext.SpecularFilter(context)
+                val reflections = specularFilter.run(skyboxTexture)
+
+                val ibl = IndirectLight.Builder().reflections(reflections).intensity(120000.0f) // Balanced with front directional light
+                    .build(engine)
+
+                // Create white skybox instead of using HDR environment
+                val whiteSkybox = Skybox.Builder()
+                    .color(1.0f, 1.0f, 1.0f, 1.0f) // White color
+                    .build(engine)
+
+                engine.destroyTexture(skyboxTexture) // Clean up the HDR skybox texture
+                specularFilter.destroy()
+                skyboxConverter.destroy()
+                context.destroy()
+
+                // destroy the previous IBL
+                engine.destroyIndirectLight(modelViewer.scene.indirectLight!!)
+                engine.destroySkybox(modelViewer.scene.skybox!!)
+
+                modelViewer.scene.skybox = whiteSkybox
+                modelViewer.scene.indirectLight = ibl
+                viewerContent.indirectLight = ibl
+            }
+        }
+    }
+
+    private suspend fun loadZip(message: RemoteServer.ReceivedMessage) {
+        // To alleviate memory pressure, remove the old model before deflating the zip.
+        withContext(Dispatchers.Main) {
+            modelViewer.destroyModel()
+        }
+
+        // Large zip files should first be written to a file to prevent OOM.
+        // It is also crucial that we null out the message "buffer" field.
+        val (zipStream, zipFile) = withContext(Dispatchers.IO) {
+            val file = File.createTempFile("incoming", "zip", cacheDir)
+            val raf = RandomAccessFile(file, "rw")
+            raf.channel.write(message.buffer)
+            message.buffer = null
+            raf.seek(0)
+            Pair(FileInputStream(file), file)
+        }
+
+        // Deflate each resource using the IO dispatcher, one by one.
+        var gltfPath: String? = null
+        var outOfMemory: String? = null
+        val pathToBufferMapping = withContext(Dispatchers.IO) {
+            val deflater = ZipInputStream(zipStream)
+            val mapping = HashMap<String, Buffer>()
+            while (true) {
+                val entry = deflater.nextEntry ?: break
+                if (entry.isDirectory) continue
+
+                // This isn't strictly required, but as an optimization
+                // we ignore common junk that often pollutes ZIP files.
+                if (entry.name.startsWith("__MACOSX")) continue
+                if (entry.name.startsWith(".DS_Store")) continue
+
+                val uri = entry.name
+                val byteArray: ByteArray? = try {
+                    deflater.readBytes()
+                } catch (e: OutOfMemoryError) {
+                    e.printStackTrace()
+                    outOfMemory = uri
+                    break
+                }
+                Log.i(TAG, "Deflated ${byteArray!!.size} bytes from $uri")
+                val buffer = ByteBuffer.wrap(byteArray)
+                mapping[uri] = buffer
+                if (uri.endsWith(".gltf") || uri.endsWith(".glb")) {
+                    gltfPath = uri
+                }
+            }
+            mapping
+        }
+
+        zipFile.delete()
+
+        if (gltfPath == null) {
+            setStatusText("Could not find .gltf or .glb in the zip.")
+            return
+        }
+
+        if (outOfMemory != null) {
+            setStatusText("Out of memory while deflating $outOfMemory")
+            return
+        }
+
+        val gltfBuffer = pathToBufferMapping[gltfPath]!!
+
+        // In a zip file, the gltf file might be in the same folder as resources, or in a different
+        // folder. It is crucial to test against both of these cases. In any case, the resource
+        // paths are all specified relative to the location of the gltf file.
+        val prefix = URI(gltfPath).resolve(".")
+
+        withContext(Dispatchers.Main) {
+            if (gltfPath.endsWith(".glb")) {
+                modelViewer.loadModelGlb(gltfBuffer)
+            } else {
+                modelViewer.loadModelGltf(gltfBuffer) { uri ->
+                    val path = prefix.resolve(uri).toString()
+                    if (!pathToBufferMapping.contains(path)) {
+                        Log.e(
+                            TAG,
+                            "Could not find '$path' in zip using prefix '$prefix' and base path '$[gltfPath]!'"
+                        )
+                        setStatusText("Zip is missing $path")
+                    }
+                    pathToBufferMapping[path]
+                }
+            }
+            updateRootTransform()
+            loadStartTime = System.nanoTime()
+            loadStartFence = modelViewer.engine.createFence()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        choreographer.postFrameCallback(frameScheduler)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        choreographer.removeFrameCallback(frameScheduler)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        choreographer.removeFrameCallback(frameScheduler)
+        remoteServer?.close()
+    }
+
+    fun loadModelData(message: RemoteServer.ReceivedMessage) {
+        Log.i(TAG, "Downloaded model ${message.label} (${message.buffer.capacity()} bytes)")
+        clearStatusText()
+        textView.text = message.label
+        CoroutineScope(Dispatchers.IO).launch {
+            when {
+                message.label.endsWith(".zip") -> loadZip(message)
+                message.label.endsWith(".hdr") -> loadHdr(message)
+                else -> loadGlb(message)
+            }
+        }
+    }
+
+    fun loadSettings(message: RemoteServer.ReceivedMessage) {
+        val json = StandardCharsets.UTF_8.decode(message.buffer).toString()
+        viewerContent.assetLights = modelViewer.asset?.lightEntities
+        automation.applySettings(modelViewer.engine, json, viewerContent)
+        modelViewer.view.colorGrading = automation.getColorGrading(modelViewer.engine)
+        modelViewer.cameraFocalLength = automation.viewerOptions.cameraFocalLength
+        modelViewer.cameraNear = automation.viewerOptions.cameraNear
+        modelViewer.cameraFar = automation.viewerOptions.cameraFar
+        updateRootTransform()
+    }
+
+    private fun updateRootTransform() {
+        if (automation.viewerOptions.autoScaleEnabled) {
+            modelViewer.transformToUnitCube()
+        } else {
+            modelViewer.clearRootTransform()
+        }
+    }
+
+    inner class FrameCallback : Choreographer.FrameCallback {
+        private val startTime = System.nanoTime()
+        override fun doFrame(frameTimeNanos: Long) {
+            choreographer.postFrameCallback(this)
+
+            loadStartFence?.let {
+                if (it.wait(Fence.Mode.FLUSH, 0) == Fence.FenceStatus.CONDITION_SATISFIED) {
+                    val end = System.nanoTime()
+                    val total = (end - loadStartTime) / 1_000_000
+                    Log.i(TAG, "The Filament backend took $total ms to load the model geometry.")
+                    modelViewer.engine.destroyFence(it)
+                    loadStartFence = null
+                }
+            }
+
+            modelViewer.animator?.apply {
+                if (animationCount > 0) {
+                    val elapsedTimeSeconds = (frameTimeNanos - startTime).toDouble() / 1_000_000_000
+                    applyAnimation(0, elapsedTimeSeconds.toFloat())
+                }
+                updateBoneMatrices()
+            }
+
+            modelViewer.render(frameTimeNanos)
+
+            // Check if a new download is in progress. If so, let the user know with toast.
+            val currentDownload = remoteServer?.peekIncomingLabel()
+            if (RemoteServer.isBinary(currentDownload) && currentDownload != latestDownload) {
+                latestDownload = currentDownload
+                Log.i(TAG, "Downloading $currentDownload")
+                setStatusText("Downloading $currentDownload")
+            }
+
+            // check if a new message has been fully received from the client.
+            val message = remoteServer?.acquireReceivedMessage()
+            if (message != null) {
+                if (message.label == latestDownload) {
+                    latestDownload = null
+                }
+                if (RemoteServer.isJson(message.label)) {
+                    loadSettings(message)
+                } else {
+                    loadModelData(message)
+                }
+            }
+        }
+    }
+
+    // Just for testing purposes, this releases the current model and reloads the default model.
+    inner class DoubleTapListener : GestureDetector.SimpleOnGestureListener() {
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            modelViewer.destroyModel()
+            createDefaultRenderables()
+            return super.onDoubleTap(e)
+        }
+    }
+}
